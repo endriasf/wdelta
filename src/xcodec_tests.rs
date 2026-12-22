@@ -43,6 +43,16 @@ fn tokens_round_trip() {
 }
 
 #[test]
+fn step_inverts_dist_for_all_values() {
+    for r in (0..=0xFFFFu32).step_by(7).chain([0, 1, 0x7FFF, 0x8000, 0x8001, 0xFFFF]) {
+        for t in (0..=0xFFFFu32).step_by(11).chain([0, 1, 0x7FFF, 0x8000, 0x8001, 0xFFFF]) { assert_eq!(step::<u16>(r, dist::<u16>(t, r)), t); }
+    }
+    let p = patterns(Fmt::F32, 3000, 2);
+    for &r in &p { for &t in &p { assert_eq!(step::<u32>(r, dist::<u32>(t, r)), t); } }
+    step::<u16>(5, 1 << 40); step::<u32>(5, -(1 << 40)); // damaged input must not overflow
+}
+
+#[test]
 fn any_bit_pattern_round_trips_in_every_format_pair() {
     for tf in ALL { for bf in ALL {
         trip(tf, &buf(tf, &patterns(tf, 60_000, 3)), bf, &buf(bf, &patterns(bf, 60_000, 4)), 200);

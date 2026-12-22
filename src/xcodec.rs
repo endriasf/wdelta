@@ -5,7 +5,7 @@
 //! Exponent payload: target fmt | coded fmt | chunks
 //! "Coded fmt" is narrower than the target's when a fp32 tensor only holds bf16 or fp16 values.
 
-use crate::fmt::{half_step, narrow_exact, ord, predict, unord, El, Fmt};
+use crate::fmt::{half_step, narrow_exact, ord, predict, El, Fmt};
 use crate::lowrank::{self, LowRank, MAX_K};
 use crate::{encode_tokens16, get_blob, get_u16, get_u32, pack_chunks, par_map, put_u16, put_u32, unpack_chunks, BitR, BitW, Buf, Res, TokHead, CHUNK};
 
@@ -92,8 +92,14 @@ impl<'a> Pred<'a> {
 /// Signed distance from prediction to target, positive when moving away from zero.
 #[inline(always)]
 fn dist<E: El>(t: u32, r: u32) -> i64 { let d = ord::<E>(t) - ord::<E>(r); if r >> (E::BITS - 1) != 0 { -d } else { d } }
+/// Inverse of `dist`: the weight d steps from r. Moving away from zero is adding to the magnitude
+/// bits; only a step across zero changes the sign (-0 and +0 are one step apart).
 #[inline(always)]
-fn step<E: El>(r: u32, d: i64) -> u32 { unord::<E>(if r >> (E::BITS - 1) != 0 { ord::<E>(r) - d } else { ord::<E>(r) + d }) }
+fn step<E: El>(r: u32, d: i64) -> u32 {
+    let h = 1u32 << (E::BITS - 1);
+    let x = (r & (h - 1)) as i64 + d;
+    if x >= 0 { (r & h) | (x as u32 & (h - 1)) } else { ((r ^ h) & h) | (!x as u32 & (h - 1)) }
+}
 
 fn chunk_len(lr: Option<(usize, usize)>) -> usize { match lr { Some((_, n)) => (CHUNK / n).max(1) * n, None => CHUNK } }
 
@@ -119,7 +125,17 @@ fn decode_chunks<E: El>(data: &[u8], nel: usize, p: &Pred) -> Res<Vec<E>> {
         let h = TokHead::read(d, &mut pos, p.nctx(), XSYM)?;
         let mut bits = BitR::new(get_blob(d, &mut pos)?);
         if p.f == p.bf && p.lr.is_none() {
-            return h.decode(out.len(), |i| p.f.exp(p.base.at(lo + i)) as usize, |i, s| { out[i] = E::put(step::<E>(p.base.at(lo + i), untok(s, &mut bits))); });
+            // one loop per format, so the format is not looked up for every weight
+            macro_rules! go { ($f:expr, $b:expr) => {{
+                let b = &$b[lo..lo + out.len()];
+                h.decode(b.len(), |i| $f.exp(b[i] as u32) as usize, |i, s| { out[i] = E::put(step::<E>(b[i] as u32, untok(s, &mut bits))); })
+            }} }
+            return match (p.f, p.base) {
+                (Fmt::BF16, Src::H(b)) => go!(Fmt::BF16, b),
+                (Fmt::F16, Src::H(b)) => go!(Fmt::F16, b),
+                (_, Src::W(b)) => go!(Fmt::F32, b),
+                _ => Err("bad format".into()),
+            };
         }
         let (mut refs, mut ctx) = (vec![0u32; out.len()], vec![0u16; out.len()]);
         p.fill(lo, &mut refs, &mut ctx);

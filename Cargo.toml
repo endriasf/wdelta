@@ -5,6 +5,7 @@ edition = "2024"
 description = "Lossless delta compression for fine-tuned model weights (safetensors)"
 license = "Apache-2.0"
 repository = "https://github.com/endriasf/wdelta"
+exclude = ["tests/golden/*"]
 
 [dependencies]
 matrixmultiply = "0.3.11"
