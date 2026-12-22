@@ -1,15 +1,17 @@
-//! wdelta v2 — lossless compression for bf16 safetensors, with delta coding against a base model.
+//! wdelta — lossless compression for model weights (safetensors), with delta coding against a base model.
 //!
 //! Per tensor:
 //!   REF    identical to the base tensor of the same name -> stored as a reference
-//!   DELTA  bf16, same size as base -> d = ord(target) - ord(base), tokenised and rANS coded
-//!          with one table per base exponent
-//!   EXP    bf16 with no usable base -> exponent byte rANS coded, sign+mantissa stored raw
+//!   XDELTA bf16, fp16 or fp32 with the same number of weights as its base (see xcodec.rs):
+//!          predict each weight from the base, optionally with a low-rank correction
+//!          (lowrank.rs), and rANS code the number of steps between prediction and target
+//!   XEXP   bf16, fp16 or fp32 with no usable base -> exponent rANS coded, the rest stored raw
 //!   RAW    anything else
+//! DELTA and EXP are the bf16-only records of v0.3 (WDZ3) files; they are still decoded.
 //! The decoded file is byte-identical to the input; a SHA-256 is stored and checked.
 //! Use base "none" to compress without a base model (EXP/RAW only).
 //!
-//! WDZ3 identifies the base: every REF/DELTA record carries the xxh3-128 hash of the base
+//! The file identifies the base: every REF/DELTA record carries the xxh3-128 hash of the base
 //! tensor it needs, checked before that tensor is used; the file carries an optional base
 //! label (env WDELTA_BASE_ID at encode time) and a fingerprint over all base tensors used.
 
@@ -25,7 +27,12 @@ use std::time::Instant;
 #[cfg(not(target_endian = "little"))]
 compile_error!("wdelta assumes a little-endian host");
 
-const MAGIC: &[u8; 4] = b"WDZ3";
+mod fmt;
+mod lowrank;
+mod xcodec;
+
+const MAGIC: &[u8; 4] = b"WDZ4";
+const MAGIC3: &[u8; 4] = b"WDZ3"; // v0.3, still readable
 const PB: u32 = 12; // probability bits
 const T: u32 = 1 << PB;
 const RANS_L: u32 = 1 << 23;
@@ -37,6 +44,8 @@ const MODE_RAW: u8 = 0;
 const MODE_REF: u8 = 1;
 const MODE_DELTA: u8 = 2;
 const MODE_EXP: u8 = 3;
+const MODE_XDELTA: u8 = 4;
+const MODE_XEXP: u8 = 5;
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
@@ -54,17 +63,21 @@ fn prof_print() {
 fn as_bytes(v: &[u16]) -> &[u8] { unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 2) } }
 fn as_bytes_mut(v: &mut [u16]) -> &mut [u8] { unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr() as *mut u8, v.len() * 2) } }
 
-/// Tensor data, kept as u16 when the byte length is even so bf16 code needs no copy.
-enum Buf { W(Vec<u16>), B(Vec<u8>) }
+/// Tensor data, kept as words of its number format so the codecs need no copy.
+enum Buf { W(Vec<u16>), D(Vec<u32>), B(Vec<u8>) }
 impl Buf {
-    fn bytes(&self) -> &[u8] { match self { Buf::W(v) => as_bytes(v), Buf::B(v) => v } }
-    fn words(&self) -> Option<&[u16]> { match self { Buf::W(v) => Some(v), Buf::B(_) => None } }
+    fn bytes(&self) -> &[u8] { match self { Buf::W(v) => as_bytes(v), Buf::D(v) => unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) }, Buf::B(v) => v } }
+    fn words(&self) -> Option<&[u16]> { match self { Buf::W(v) => Some(v), _ => None } }
 }
 
-fn read_range(path: &Path, off: u64, len: u64) -> Res<Buf> {
+fn read_range(path: &Path, off: u64, len: u64, dtype: &str) -> Res<Buf> {
     let mut f = File::open(path)?;
     f.seek(SeekFrom::Start(off))?;
-    if len % 2 == 0 {
+    if dtype == "F32" && len % 4 == 0 {
+        let mut v = vec![0u32; (len / 4) as usize];
+        f.read_exact(unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr() as *mut u8, v.len() * 4) })?;
+        Ok(Buf::D(v))
+    } else if len % 2 == 0 {
         let mut v = vec![0u16; (len / 2) as usize];
         f.read_exact(as_bytes_mut(&mut v))?;
         Ok(Buf::W(v))
@@ -77,7 +90,7 @@ fn read_range(path: &Path, off: u64, len: u64) -> Res<Buf> {
 
 // ------------------------------------------------------------------ safetensors
 
-struct TInfo { name: String, dtype: String, start: u64, end: u64 }
+struct TInfo { name: String, dtype: String, rows: usize, start: u64, end: u64 }
 struct StFile { header_raw: Vec<u8>, data_base: u64, tensors: Vec<TInfo> }
 
 fn read_st(path: &Path) -> Res<StFile> {
@@ -95,6 +108,7 @@ fn read_st(path: &Path) -> Res<StFile> {
         tensors.push(TInfo {
             name: k.clone(),
             dtype: meta["dtype"].as_str().unwrap_or("").to_string(),
+            rows: meta["shape"].as_array().and_then(|s| s.first()).and_then(|x| x.as_u64()).unwrap_or(0) as usize,
             start: off[0].as_u64().ok_or("off")?,
             end: off[1].as_u64().ok_or("off")?,
         });
@@ -127,9 +141,30 @@ fn load_base(dir: &str) -> Res<BaseIndex> {
 
 fn base_tensor(base: &BaseIndex, name: &str) -> Res<Option<(Buf, String)>> {
     match base.map.get(name) {
-        Some((p, off, len, dt)) => Ok(Some((read_range(p, *off, *len)?, dt.clone()))),
+        Some((p, off, len, dt)) => Ok(Some((read_range(p, *off, *len, dt)?, dt.clone()))),
         None => Ok(None),
     }
+}
+
+/// Name of the base tensor that corresponds to a target tensor. Fine-tuned task models often add or
+/// drop a prefix ("wav2vec2_bert.encoder.x" for "encoder.x"), so if the exact name is missing,
+/// accept the one base tensor whose name is a dotted suffix (or extension) with the same byte length per weight.
+fn match_base<'a>(base: &'a BaseIndex, t: &TInfo) -> Option<&'a str> {
+    if let Some((k, _)) = base.map.get_key_value(&t.name) { return Some(k); }
+    let weights = |len: u64, dt: &str| fmt::Fmt::of_dtype(dt).map(|f| len / f.size() as u64);
+    let want = weights(t.end - t.start, &t.dtype)?;
+    let fits = |k: &str| base.map.get_key_value(k).filter(|(_, v)| weights(v.2, &v.3) == Some(want)).map(|(k, _)| k.as_str());
+    // drop leading parts of the target's name, longest remaining name first; keep at least two parts
+    let mut rest = t.name.as_str();
+    while let Some((_, r)) = rest.split_once('.') {
+        if !r.contains('.') { break; }
+        if let Some(k) = fits(r) { return Some(k); }
+        rest = r;
+    }
+    if !t.name.contains('.') { return None; }
+    let tail = format!(".{}", t.name);
+    let mut c = base.map.keys().filter(|k| k.ends_with(&tail)).filter_map(|k| fits(k));
+    match (c.next(), c.next()) { (Some(k), None) => Some(k), _ => None }
 }
 
 // ------------------------------------------------------------------ bf16 helpers
@@ -138,6 +173,7 @@ fn base_tensor(base: &BaseIndex, name: &str) -> Res<Option<(Buf, String)>> {
 fn ord(u: u16) -> i32 { if u & 0x8000 != 0 { 0x7FFF - (u & 0x7FFF) as i32 } else { u as i32 + 0x8000 } }
 #[inline(always)]
 fn unord(o: i32) -> u16 { if o >= 0x8000 { (o - 0x8000) as u16 } else { 0x8000 | (0x7FFF - o) as u16 } }
+#[cfg(test)]
 #[inline(always)]
 fn tokenize(d: i32) -> (u8, u32, u32) {
     let a = d.unsigned_abs();
@@ -229,6 +265,7 @@ fn normalize(counts: &[u64]) -> Vec<u32> {
     f
 }
 
+#[cfg(test)]
 /// Code `toks` (each < nsym) with one static table per context byte `ctx[i]`.
 /// NSTATE interleaved rANS states (element i uses state i % NSTATE) share one byte stream.
 fn encode_tokens(toks: &[u8], ctx: &[u8], nsym: usize) -> Vec<u8> {
@@ -322,8 +359,99 @@ fn decode_tokens_with<C: Fn(usize) -> u8, S: FnMut(usize, u8)>(data: &[u8], p: &
     Ok(())
 }
 
+/// v0.4 token coder: as `encode_tokens`, with up to 65536 contexts and a leaner table header.
+fn encode_tokens16(out: &mut Vec<u8>, toks: &[u8], ctx: &[u16], nctx: usize, nsym: usize) {
+    let n = toks.len();
+    let mut counts = vec![0u64; nctx * nsym];
+    for i in 0..n { counts[ctx[i] as usize * nsym + toks[i] as usize] += 1; }
+    let mut fc = vec![(0u32, 0u32); nctx * nsym];
+    let used: Vec<usize> = (0..nctx).filter(|&c| counts[c * nsym..(c + 1) * nsym].iter().any(|&x| x > 0)).collect();
+    put_u16(out, used.len() as u16);
+    for &c in &used {
+        let f = normalize(&counts[c * nsym..(c + 1) * nsym]);
+        put_u16(out, c as u16);
+        put_u16(out, f.iter().filter(|&&x| x > 0).count() as u16);
+        let mut acc = 0;
+        for s in 0..nsym { fc[c * nsym + s] = (f[s], acc); acc += f[s]; if f[s] > 0 { out.push(s as u8); put_u16(out, f[s] as u16); } }
+    }
+    let mut r: Vec<u8> = Vec::with_capacity(n / 2 + 16);
+    let mut x = [RANS_L; NSTATE];
+    for i in (0..n).rev() {
+        let j = i % NSTATE;
+        let (f, c) = fc[ctx[i] as usize * nsym + toks[i] as usize];
+        let x_max = ((RANS_L >> PB) << 8) * f;
+        while x[j] >= x_max { r.push(x[j] as u8); x[j] >>= 8; }
+        x[j] = ((x[j] / f) << PB) + (x[j] % f) + c;
+    }
+    for j in (0..NSTATE).rev() { for k in 0..4 { r.push((x[j] >> (8 * k)) as u8); } }
+    r.reverse();
+    r.extend_from_slice(&[0u8; 4]);
+    put_u32(out, r.len() as u32);
+    out.extend_from_slice(&r);
+}
+
+/// Tables and byte stream written by `encode_tokens16`, ready to decode.
+struct TokHead<'a> { ctx_of: Vec<u16>, tbl: Vec<Slot>, r: &'a [u8] }
+impl<'a> TokHead<'a> {
+    fn read(data: &'a [u8], p: &mut usize, nctx: usize, nsym: usize) -> Res<TokHead<'a>> {
+        let used = get_u16(data, p)? as usize;
+        // every table takes at least 7 bytes, which bounds the memory a damaged file can ask for
+        if used > nctx || used * 7 > data.len() - *p { return Err("bad table count".into()); }
+        let mut ctx_of = vec![u16::MAX; nctx];
+        let mut tbl = vec![Slot::default(); used * T as usize];
+        for c in 0..used {
+            let id = get_u16(data, p)? as usize;
+            let nz = get_u16(data, p)? as usize;
+            if id >= nctx { return Err("bad table".into()); }
+            ctx_of[id] = c as u16;
+            let mut acc = 0u32;
+            for _ in 0..nz {
+                let s = *data.get(*p).ok_or("truncated")?; *p += 1;
+                let f = get_u16(data, p)? as u32;
+                if f == 0 || acc + f > T || (s as usize) >= nsym { return Err("bad table".into()); }
+                for k in 0..f { tbl[c * T as usize + (acc + k) as usize] = Slot { freq: f as u16, bias: k as u16, sym: s }; }
+                acc += f;
+            }
+            if acc != T { return Err("bad table".into()); }
+        }
+        let r = get_blob(data, p)?;
+        if r.len() < 4 * NSTATE + 4 { return Err("short stream".into()); }
+        Ok(TokHead { ctx_of, tbl, r })
+    }
+    /// Decode n tokens; `ctx(i)` gives element i's context, `sink(i, sym)` receives each token.
+    #[inline(always)]
+    fn decode<C: Fn(usize) -> usize, S: FnMut(usize, u8)>(&self, n: usize, ctx: C, mut sink: S) -> Res<()> {
+        let r = self.r;
+        let mut x = [0u32; NSTATE];
+        for (j, x) in x.iter_mut().enumerate() { *x = u32::from_be_bytes(r[4 * j..4 * j + 4].try_into()?); }
+        let [mut x0, mut x1, mut x2, mut x3] = x;
+        let mut rp = 16usize;
+        let rl = r.len() - 4;
+        macro_rules! step {
+            ($x:ident, $i:expr) => {{
+                let c = self.ctx_of[ctx($i)];
+                if c == u16::MAX { return Err("unknown context".into()); }
+                let e = self.tbl[c as usize * T as usize + ($x & (T - 1)) as usize];
+                sink($i, e.sym);
+                $x = e.freq as u32 * ($x >> PB) + e.bias as u32;
+                while $x < RANS_L {
+                    if rp >= rl { return Err("stream overrun".into()); }
+                    $x = ($x << 8) | r[rp] as u32; rp += 1;
+                }
+            }};
+        }
+        let mut i = 0;
+        while i + 3 < n { step!(x0, i); step!(x1, i + 1); step!(x2, i + 2); step!(x3, i + 3); i += 4; }
+        if i < n { step!(x0, i); i += 1; }
+        if i < n { step!(x1, i); i += 1; }
+        if i < n { step!(x2, i); }
+        Ok(())
+    }
+}
+
 // ------------------------------------------------------------------ chunk codecs
 
+#[cfg(test)]
 fn encode_delta_chunk(a: &[u16], b: &[u16]) -> Vec<u8> {
     let n = a.len();
     let mut toks = vec![0u8; n];
@@ -358,6 +486,7 @@ fn decode_delta_chunk(data: &[u8], b: &[u16], a: &mut [u16]) -> Res<()> {
     })
 }
 
+#[cfg(test)]
 fn encode_exp_chunk(a: &[u16]) -> Vec<u8> {
     let n = a.len();
     let toks: Vec<u8> = a.iter().map(|&u| exp_of(u)).collect();
@@ -415,29 +544,31 @@ fn pack_chunks(chunks: Vec<Vec<u8>>) -> Vec<u8> {
     out
 }
 
-/// Decode `nel` u16s from a chunked payload; `f(chunk_bytes, lo, out_slice)` decodes one chunk.
-fn unpack_chunks<F: Fn(&[u8], usize, &mut [u16]) -> Res<()> + Sync>(data: &[u8], nel: usize, f: F) -> Res<Vec<u16>> {
+/// Decode `nel` elements from a payload with `cl` elements per chunk; `f(chunk_bytes, lo, out_slice)` decodes one chunk.
+fn unpack_chunks<E: Copy + Default + Send, F: Fn(&[u8], usize, &mut [E]) -> Res<()> + Sync>(data: &[u8], nel: usize, cl: usize, f: F) -> Res<Vec<E>> {
     let mut p = 0;
     let nch = get_u32(data, &mut p)? as usize;
-    if nch != nel.div_ceil(CHUNK) { return Err("chunk count mismatch".into()); }
+    if nch != nel.div_ceil(cl) { return Err("chunk count mismatch".into()); }
     let mut spans = Vec::with_capacity(nch);
     let lens: Vec<usize> = (0..nch).map(|_| get_u64(data, &mut p).map(|x| x as usize)).collect::<Res<_>>()?;
     for l in lens { let e = p.checked_add(l).ok_or("bad chunk length")?; let s = data.get(p..e).ok_or("truncated")?; spans.push(s); p = e; }
-    let mut a = vec![0u16; nel];
+    let mut a = vec![E::default(); nel];
     {
-        let parts: Vec<std::sync::Mutex<&mut [u16]>> = a.chunks_mut(CHUNK).map(std::sync::Mutex::new).collect();
-        let errs = par_map(nch, |i| { let mut g = parts[i].lock().unwrap(); f(spans[i], i * CHUNK, &mut g).map_err(|e| e.to_string()) });
+        let parts: Vec<std::sync::Mutex<&mut [E]>> = a.chunks_mut(cl).map(std::sync::Mutex::new).collect();
+        let errs = par_map(nch, |i| { let mut g = parts[i].lock().unwrap(); f(spans[i], i * cl, &mut g).map_err(|e| e.to_string()) });
         for e in errs { e?; }
     }
     Ok(a)
 }
 
+#[cfg(test)]
 fn encode_delta(a: &[u16], b: &[u16]) -> Vec<u8> {
     pack_chunks(par_map(a.len().div_ceil(CHUNK), |i| {
         let lo = i * CHUNK; let hi = (lo + CHUNK).min(a.len());
         encode_delta_chunk(&a[lo..hi], &b[lo..hi])
     }))
 }
+#[cfg(test)]
 fn encode_exp(a: &[u16]) -> Vec<u8> {
     pack_chunks(par_map(a.len().div_ceil(CHUNK), |i| {
         let lo = i * CHUNK; let hi = (lo + CHUNK).min(a.len());
@@ -448,7 +579,7 @@ fn encode_exp(a: &[u16]) -> Vec<u8> {
 // ------------------------------------------------------------------ file level
 
 #[derive(Default)]
-struct Stats { n: [usize; 4], bytes_in: [u64; 4], bytes_out: [u64; 4] }
+struct Stats { n: [usize; 6], bytes_in: [u64; 6], bytes_out: [u64; 6], low_rank: usize }
 
 fn encode_file(base: &BaseIndex, input: &Path, output: &Path) -> Res<()> {
     let t0 = Instant::now();
@@ -477,24 +608,28 @@ fn encode_file(base: &BaseIndex, input: &Path, output: &Path) -> Res<()> {
     w.write_all(&(recs.len() as u32).to_le_bytes())?;
     let mut stats = Stats::default();
     for (s, e, t) in recs {
-        let tgt = read_range(input, st.data_base + s, e - s)?;
+        let tgt = read_range(input, st.data_base + s, e - s, t.map(|t| t.dtype.as_str()).unwrap_or(""))?;
         sha.update(tgt.bytes());
         let (mut mode, mut payload, mut name) = (MODE_RAW, Vec::new(), String::new());
         let mut bhash: u128 = 0;
         if let Some(t) = t {
-            let is_bf16 = t.dtype == "BF16" && tgt.words().is_some();
-            if let Some((bt, bdt)) = base_tensor(base, &t.name)? {
+            let raw = tgt.bytes().len();
+            let tf = fmt::Fmt::of_dtype(&t.dtype).filter(|_| !matches!(tgt, Buf::B(_)));
+            if let Some(bname) = match_base(base, t) {
+                let (bt, bdt) = base_tensor(base, bname)?.ok_or("base tensor vanished")?;
                 bhash = xxh3_128(bt.bytes());
                 if bt.bytes() == tgt.bytes() {
-                    mode = MODE_REF; name = t.name.clone();
-                } else if is_bf16 && bdt == "BF16" && bt.bytes().len() == tgt.bytes().len() {
-                    let p = encode_delta(tgt.words().unwrap(), bt.words().unwrap());
-                    if p.len() < tgt.bytes().len() { mode = MODE_DELTA; payload = p; name = t.name.clone(); }
+                    mode = MODE_REF; name = bname.to_string();
+                } else if let (Some(tf), Some(bf)) = (tf, fmt::Fmt::of_dtype(&bdt)) && raw / tf.size() == bt.bytes().len() / bf.size() {
+                    if let Some(p) = xcodec::encode_xdelta(tf, &tgt, bf, &bt, t.rows) && p.len() < raw {
+                        if p[3] & 1 == 1 { stats.low_rank += 1; }
+                        mode = MODE_XDELTA; payload = p; name = bname.to_string();
+                    }
                 }
             }
-            if mode == MODE_RAW && is_bf16 && tgt.bytes().len() >= 4096 {
-                let p = encode_exp(tgt.words().unwrap());
-                if p.len() < tgt.bytes().len() { mode = MODE_EXP; payload = p; }
+            // no base, or one so different that coding against it saves little
+            if let Some(tf) = tf && raw >= 4096 && (mode == MODE_RAW || mode == MODE_XDELTA && payload.len() > raw * 3 / 5) {
+                if let Some(p) = xcodec::encode_xexp(tf, &tgt) && p.len() < if mode == MODE_RAW { raw } else { payload.len() } { mode = MODE_XEXP; payload = p; name.clear(); }
             }
         }
         if mode == MODE_RAW { payload = tgt.bytes().to_vec(); }
@@ -521,13 +656,13 @@ fn encode_file(base: &BaseIndex, input: &Path, output: &Path) -> Res<()> {
     println!("{} -> {}", input.display(), output.display());
     println!("  {:.3} GB -> {:.3} GB = {:.2}% of original  (encode {:.0} MB/s)",
              flen as f64 / 1e9, olen as f64 / 1e9, 100.0 * olen as f64 / flen as f64, flen as f64 / 1e6 / secs);
-    if stats.n[1] + stats.n[2] > 0 {
-        println!("  base: {} tensors used, fingerprint {:032x}{}", stats.n[1] + stats.n[2], fingerprint,
+    if stats.n[1] + stats.n[4] > 0 {
+        println!("  base: {} tensors used, fingerprint {:032x}{}", stats.n[1] + stats.n[4], fingerprint,
                  if base_id.is_empty() { String::new() } else { format!(", label \"{base_id}\"") });
     }
     let pct = |m: usize| if stats.bytes_in[m] > 0 { 100.0 * stats.bytes_out[m] as f64 / stats.bytes_in[m] as f64 } else { 0.0 };
-    println!("  tensors: {} delta ({:.2}%), {} exp-coded ({:.2}%), {} identical, {} raw ({:.3} GB)",
-             stats.n[2], pct(2), stats.n[3], pct(3), stats.n[1], stats.n[0], stats.bytes_in[0] as f64 / 1e9);
+    println!("  tensors: {} delta ({:.2}%, {} low-rank), {} exp-coded ({:.2}%), {} identical, {} raw ({:.3} GB)",
+             stats.n[4], pct(4), stats.low_rank, stats.n[5], pct(5), stats.n[1], stats.n[0], stats.bytes_in[0] as f64 / 1e9);
     Ok(())
 }
 
@@ -540,7 +675,8 @@ fn decode_file(base: &BaseIndex, input: &Path, output: Option<&Path>) -> Res<()>
         if n as u64 > flen.saturating_sub(pos) { return Err("file is truncated or damaged".into()); }
         let mut v = vec![0u8; n]; f.read_exact(&mut v)?; pos += n as u64; Ok(v)
     };
-    if rd(4)? != MAGIC { return Err("not a WDZ3 file".into()); }
+    let magic = rd(4)?;
+    if magic != MAGIC && magic != MAGIC3 { return Err("not a .wdz file this version can read (WDZ3 or WDZ4)".into()); }
     let u64_of = |v: Vec<u8>| -> u64 { u64::from_le_bytes(v.try_into().unwrap()) };
     let bl = u16::from_le_bytes(rd(2)?.try_into().unwrap()) as usize;
     let base_id = String::from_utf8(rd(bl)?)?;
@@ -598,16 +734,25 @@ fn decode_file(base: &BaseIndex, input: &Path, output: Option<&Path>) -> Res<()>
                 let t = Instant::now();
                 let b = bt.words().ok_or("base not bf16")?;
                 if (b.len() as u64) * 2 != nbytes { return Err(format!("damaged record for {name}").into()); }
-                let a = unpack_chunks(&payload, b.len(), |d, lo, out| decode_delta_chunk(d, &b[lo..lo + out.len()], out))?;
+                let a = unpack_chunks(&payload, b.len(), CHUNK, |d, lo, out| decode_delta_chunk(d, &b[lo..lo + out.len()], out))?;
                 prof(2, t);
                 Buf::W(a)
             }
             MODE_EXP => {
                 if nbytes % 2 != 0 || (nbytes / 2) as usize > payload.len() { return Err(format!("damaged record for {name}").into()); }
-                let a = unpack_chunks(&payload, (nbytes / 2) as usize, |d, _, out| decode_exp_chunk(d, out))?;
+                let a = unpack_chunks(&payload, (nbytes / 2) as usize, CHUNK, |d, _, out| decode_exp_chunk(d, out))?;
                 prof(2, t);
                 Buf::W(a)
             }
+            MODE_XDELTA => {
+                let bt = base_buf.ok_or("missing base")?;
+                prof(0, t);
+                let t = Instant::now();
+                let a = xcodec::decode_xdelta(&payload, &bt, nbytes).map_err(|e| format!("{name}: {e}"))?;
+                prof(2, t);
+                a
+            }
+            MODE_XEXP => { let a = xcodec::decode_xexp(&payload, nbytes)?; prof(2, t); a }
             _ => return Err("bad mode".into()),
         };
         if buf.bytes().len() as u64 != nbytes { return Err(format!("size mismatch in {name}").into()); }
@@ -702,7 +847,8 @@ fn bitx_size(base: &BaseIndex, input: &Path, level: i32) -> Res<()> {
 fn info_file(input: &Path) -> Res<()> {
     let mut f = std::io::BufReader::new(File::open(input)?);
     fn rdf(f: &mut impl Read, n: usize) -> Res<Vec<u8>> { let mut v = vec![0u8; n]; f.read_exact(&mut v)?; Ok(v) }
-    if rdf(&mut f, 4)? != MAGIC { return Err("not a WDZ3 file".into()); }
+    let magic = rdf(&mut f, 4)?;
+    if magic != MAGIC && magic != MAGIC3 { return Err("not a .wdz file this version can read (WDZ3 or WDZ4)".into()); }
     let bl = u16::from_le_bytes(rdf(&mut f, 2)?.try_into().unwrap()) as usize;
     let base_id = String::from_utf8(rdf(&mut f, bl)?)?;
     let hl = u64::from_le_bytes(rdf(&mut f, 8)?.try_into().unwrap());
@@ -710,7 +856,7 @@ fn info_file(input: &Path) -> Res<()> {
     f.seek_relative(hl as i64)?;
     let data_len = u64::from_le_bytes(rdf(&mut f, 8)?.try_into().unwrap());
     let nrec = u32::from_le_bytes(rdf(&mut f, 4)?.try_into().unwrap());
-    let (mut n, mut inb, mut outb) = ([0usize; 4], [0u64; 4], [0u64; 4]);
+    let (mut n, mut inb, mut outb) = ([0usize; 6], [0u64; 6], [0u64; 6]);
     for _ in 0..nrec {
         let mode = rdf(&mut f, 1)?[0] as usize;
         let nb = u64::from_le_bytes(rdf(&mut f, 8)?.try_into().unwrap());
@@ -719,11 +865,12 @@ fn info_file(input: &Path) -> Res<()> {
         if nl > 0 { rdf(&mut f, 16)?; }
         let pl = u64::from_le_bytes(rdf(&mut f, 8)?.try_into().unwrap());
         f.seek_relative(pl as i64)?;
+        let mode = match mode { 4 => 2, 5 => 3, m => m }; // same meaning as the v0.3 records
         if mode < 4 { n[mode] += 1; inb[mode] += nb; outb[mode] += pl; }
     }
     let fp = u128::from_le_bytes(rdf(&mut f, 16)?.try_into().unwrap());
     let total_out = std::fs::metadata(input)?.len();
-    println!("{}: WDZ3, {:.3} GB of tensor data stored in {:.3} GB", input.display(), data_len as f64 / 1e9, total_out as f64 / 1e9);
+    println!("{}: {}, {:.3} GB of tensor data stored in {:.3} GB", input.display(), String::from_utf8_lossy(&magic), data_len as f64 / 1e9, total_out as f64 / 1e9);
     if n[1] + n[2] > 0 {
         println!("  needs base: {}", if base_id.is_empty() { "(no label)" } else { &base_id });
         println!("  base fingerprint: {fp:032x} ({} base tensors)", n[1] + n[2]);
@@ -864,10 +1011,10 @@ mod tests {
         let b: Vec<u16> = (0..n).map(|_| rng.weight()).collect();
         let a: Vec<u16> = b.iter().map(|&u| unord((ord(u) + (rng.u16() % 5) as i32 - 2).clamp(0, 65535))).collect();
         let enc = encode_delta(&a, &b);
-        let out = unpack_chunks(&enc, n, |d, lo, o| decode_delta_chunk(d, &b[lo..lo + o.len()], o)).unwrap();
+        let out = unpack_chunks(&enc, n, CHUNK, |d, lo, o| decode_delta_chunk(d, &b[lo..lo + o.len()], o)).unwrap();
         assert!(out == a);
         let enc = encode_exp(&a);
-        let out = unpack_chunks(&enc, n, |d, _, o| decode_exp_chunk(d, o)).unwrap();
+        let out = unpack_chunks(&enc, n, CHUNK, |d, _, o| decode_exp_chunk(d, o)).unwrap();
         assert!(out == a);
     }
 

@@ -26,5 +26,8 @@ T=$(mktemp -d)
 trap 'rm -rf "$T"' EXIT
 "$PY" tests/make_golden.py "$T"
 "$WDELTA_BIN" encode "$T/base.safetensors" "$T/ft.safetensors" "$T/ft.wdz" > /dev/null
+"$WDELTA_BIN" encode "$T/base4.safetensors" "$T/ft4.safetensors" "$T/ft4.wdz" > /dev/null
 "$PY" tests/fuzz_decode.py "$WDELTA_BIN" "$T/base.safetensors" "$T/ft.safetensors" "$T/ft.wdz" "${FUZZ_N:-800}"
+"$PY" tests/fuzz_decode.py "$WDELTA_BIN" "$T/base4.safetensors" "$T/ft4.safetensors" "$T/ft4.wdz" "${FUZZ_N:-800}"
+"$PY" tests/fuzz_decode.py "$WDELTA_BIN" tests/golden/base.safetensors tests/golden/ft.safetensors tests/golden/ft-v3.wdz "$((${FUZZ_N:-800} / 4))"
 echo "All tests passed."
