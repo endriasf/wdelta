@@ -60,7 +60,9 @@ impl<'a> Pred<'a> {
     }
     fn nctx(&self) -> usize { if self.fine { 2048 } else { 256 } }
     /// Predicted values and contexts for elements lo..lo + refs.len().
-    fn fill(&self, lo: usize, refs: &mut [u32], ctx: &mut [u16]) {
+    fn fill(&self, lo: usize, refs: &mut [u32], ctx: &mut [u16]) { self.fill_row(lo, self.lr.map_or(0, |l| lo / l.n), refs, ctx) }
+    /// As `fill`, with the first element on row `lrow` of the low-rank prediction.
+    fn fill_row(&self, lo: usize, lrow: usize, refs: &mut [u32], ctx: &mut [u16]) {
         let (f, bf) = (self.f, self.bf);
         if f == bf && self.lr.is_none() {
             for i in 0..refs.len() { let r = self.base.at(lo + i); refs[i] = r; ctx[i] = f.exp(r) as u16; }
@@ -78,7 +80,7 @@ impl<'a> Pred<'a> {
             Some(l) => {
                 let mut row = vec![0f32; l.n];
                 for (k, (r, c)) in refs.chunks_mut(l.n).zip(ctx.chunks_mut(l.n)).enumerate() {
-                    l.row(lo / l.n + k, &mut row);
+                    l.row(lrow + k, &mut row);
                     let at = lo + k * l.n;
                     each!(|i: usize| row[i], at, r, c);
                 }
@@ -162,9 +164,10 @@ fn get_factors(d: &[u8], p: &mut usize, nel: usize) -> Res<LowRank> {
 }
 
 /// Estimated size in bits of coding `t` with prediction `p`, from a sample of its rows.
-fn estimate<E: El>(t: &[E], p: &Pred, n: usize) -> f64 {
-    let m = t.len() / n;
-    let every = (t.len() / 1_500_000).max(1);
+/// `at[i]` is the tensor row that row i of the low-rank prediction stands for.
+fn estimate<E: El>(t: &[E], p: &Pred, n: usize, at: &[usize]) -> f64 {
+    let m = at.len();
+    let every = (m * n / 1_000_000).max(1);
     let rows: Vec<usize> = (0..m).step_by(every).collect();
     let nc = p.nctx();
     let parts = rows.len().min(4);
@@ -172,8 +175,9 @@ fn estimate<E: El>(t: &[E], p: &Pred, n: usize) -> f64 {
         let (mut cnt, mut extra) = (vec![0u32; nc * XSYM], 0u64);
         let (mut refs, mut ctx) = (vec![0u32; n], vec![0u16; n]);
         for &r in rows.iter().skip(q).step_by(parts) {
-            p.fill(r * n, &mut refs, &mut ctx);
-            for j in 0..n { let (s, _, eb) = tok(dist::<E>(t[r * n + j].get(), refs[j])); cnt[ctx[j] as usize * XSYM + s as usize] += 1; extra += eb as u64; }
+            let o = at[r] * n;
+            p.fill_row(o, r, &mut refs, &mut ctx);
+            for j in 0..n { let (s, _, eb) = tok(dist::<E>(t[o + j].get(), refs[j])); cnt[ctx[j] as usize * XSYM + s as usize] += 1; extra += eb as u64; }
         }
         (cnt, extra)
     });
@@ -214,10 +218,10 @@ fn delta_payload<E: El>(tf: Fmt, f: Fmt, t: &[E], bf: Fmt, b: Src, rows: usize) 
     let fill = |g: &(dyn Fn(usize) -> f32 + Sync)| -> Vec<f32> { par_map(m, |i| (i * n..(i + 1) * n).map(g).collect::<Vec<f32>>()).concat() };
     let d = fill(&diff);
     let h = fill(&|i| half_step(f, t[i].get()));
-    let cost = |l: &LowRank| -> f64 {
+    let cost = |l: &LowRank, rows: &[usize]| -> f64 {
         let mut fb = Vec::new();
         put_factors(&mut fb, l);
-        fb.len() as f64 * 8.0 + estimate(t, &Pred::new(f, bf, b, Some(l)), n)
+        fb.len() as f64 * 8.0 + estimate(t, &Pred::new(f, bf, b, Some(l)), n, rows)
     };
     if let Some((l, c)) = lowrank::fit(&d, &h, m, n, out.len() as f64 * 8.0, &cost) {
         if std::env::var("WDELTA_PROF").is_ok() { eprintln!("  low rank: {m} x {n}, rank {}, {:.2}% -> about {:.2}%", l.k, 100.0 * out.len() as f64 / (t.len() * f.size()) as f64, c / 8.0 / (t.len() * f.size()) as f64 * 100.0); }

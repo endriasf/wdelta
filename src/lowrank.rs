@@ -235,50 +235,73 @@ impl Fit<'_> {
     }
 }
 
+/// Search on at most this many rows; the final refinement uses all of them.
+const SEARCH_ROWS: usize = 1536;
+
 /// Fit the change `d` (each entry known to within +-`h`) by a low-rank matrix, choosing rank and
-/// precision by `cost` (estimated total bits). `direct` is the cost without a fit; the search stops
-/// early if low ranks save almost nothing. Returns the cheapest fit found and its cost.
-pub fn fit(d: &[f32], h: &[f32], m: usize, n: usize, direct: f64, cost: &dyn Fn(&LowRank) -> f64) -> Option<(LowRank, f64)> {
-    let kmax = MAX_K.min(m.min(n) / 4);
-    let mut r = Rng(0xD1B54A32D192ED03);
+/// precision by `cost(fit, rows)`: the estimated bits for coding those rows, factors included.
+/// `direct` is the cost of the whole tensor without a fit; the search stops early if low ranks save
+/// almost nothing. Returns the cheapest fit found and its estimated cost.
+pub fn fit(d: &[f32], h: &[f32], m: usize, n: usize, direct: f64, cost: &dyn Fn(&LowRank, &[usize]) -> f64) -> Option<(LowRank, f64)> {
     let mut hs: Vec<f32> = h.iter().step_by((h.len() / 4096).max(1)).copied().collect();
     hs.sort_by(f32::total_cmp);
     let tol = hs[hs.len() / 2];
+    let all: Vec<usize> = (0..m).collect();
+    let (k, w) = if m > SEARCH_ROWS * 3 / 2 {
+        let mut r = Rng(0xA0761D6478BD642F);
+        let rows: Vec<usize> = (0..SEARCH_ROWS).map(|i| { let (a, b) = (m * i / SEARCH_ROWS, m * (i + 1) / SEARCH_ROWS); a + r.next() as usize % (b - a) }).collect();
+        let part = |x: &[f32]| rows.iter().flat_map(|&i| x[i * n..(i + 1) * n].iter().copied()).collect::<Vec<f32>>();
+        search(&part(d), &part(h), SEARCH_ROWS, n, tol, direct, m as f64 / SEARCH_ROWS as f64, &rows, cost)?
+    } else { search(d, h, m, n, tol, direct, 1.0, &all, cost)? };
+    let mut f = Fit { d, h, m, n, k, x: d.to_vec(), u: vec![], w };
+    f.project();
+    f.run(if k <= 16 { 24 } else { 12 }); // small ranks are cheap to refine
+    let ev = f.rotate(k);
+    f.best_quant(&ev, &|l| cost(l, &all), tol, true)
+}
+
+/// Find the best rank on the given rows, which stand for `scale` times as many.
+/// Returns it with the matching factor over the columns.
+#[allow(clippy::too_many_arguments)]
+fn search(d: &[f32], h: &[f32], m: usize, n: usize, tol: f32, direct: f64, scale: f64, rows: &[usize], cost: &dyn Fn(&LowRank, &[usize]) -> f64) -> Option<(usize, Vec<f32>)> {
+    // factors over the columns are shared by all rows: charge them once, not `scale` times
+    let cost = |l: &LowRank| -> f64 {
+        let v_bits: f64 = if scale > 1.0 { l.v.iter().map(|&x| 1.5 + (1.0 + x.unsigned_abs() as f64).log2()).sum() } else { 0.0 };
+        cost(l, rows) * scale - v_bits * (scale - 1.0)
+    };
+    let kmax = MAX_K.min(m.min(n) / 4);
+    let mut r = Rng(0xD1B54A32D192ED03);
     let mut f = Fit { d, h, m, n, k: 8.min(kmax), x: d.to_vec(), u: vec![], w: vec![] };
     f.w = (0..n * f.k).map(|_| r.f()).collect();
     f.project(); f.project();
     let mut best: Option<(f64, usize)> = None;
-    let mut saved: (Vec<f32>, Vec<f32>) = Default::default();
+    let mut saved: Vec<f32> = vec![];
     loop {
         f.run(3);
         let ev = f.rotate(f.k);
         let mut found = false;
         // a sharp drop shows the true rank: drop the rest, refit and compare
-        if let Some(t) = knee(&ev, 1.5).filter(|&t| t < f.k) {
+        let drop = knee(&ev, 1.5).filter(|&t| t < f.k);
+        if let Some(t) = drop {
             let (u, w, k) = (f.u.clone(), f.w.clone(), f.k);
-            let ev = f.rotate(t); let _ = ev;
+            f.rotate(t);
             f.run(3);
             let ev = f.rotate(t);
-            if let Some((_, c)) = f.best_quant(&ev, cost, tol, false) {
-                if best.is_none_or(|b| c < b.0) { best = Some((c, t)); saved = (f.u.clone(), f.w.clone()); found = true; }
-            }
+            if let Some((_, c)) = f.best_quant(&ev, &cost, tol, false) && best.is_none_or(|b| c < b.0) { best = Some((c, t)); saved = f.w.clone(); found = true; }
             (f.u, f.w, f.k) = (u, w, k);
         }
-        let c = f.best_quant(&ev, cost, tol, false).map(|b| b.1).unwrap_or(f64::INFINITY);
-        if best.is_none_or(|b| c < b.0) { best = Some((c, f.k)); saved = (f.u.clone(), f.w.clone()); found = true; }
+        let c = f.best_quant(&ev, &cost, tol, false).map(|b| b.1).unwrap_or(f64::INFINITY);
+        if best.is_none_or(|b| c < b.0) { best = Some((c, f.k)); saved = f.w.clone(); found = true; }
+        else if drop.is_some_and(|t| best.is_some_and(|b| b.1 == t)) { break; } // the true rank is found
         if f.k >= 16 && best.is_some_and(|b| b.0 > 0.95 * direct) { return None; }
         if !found || f.k * 2 > kmax { break; }
         // double the rank: keep the factors, add random directions
         let k = f.k;
-        let scale = (ev[k - 1].sqrt() / (n as f64).sqrt()) as f32 + f32::MIN_POSITIVE;
-        f.w = (0..n).flat_map(|j| { let mut v = f.w[j * k..(j + 1) * k].to_vec(); v.extend((0..k).map(|_| r.f() * scale)); v }).collect();
+        let s = (ev[k - 1].sqrt() / (n as f64).sqrt()) as f32 + f32::MIN_POSITIVE;
+        f.w = (0..n).flat_map(|j| { let mut v = f.w[j * k..(j + 1) * k].to_vec(); v.extend((0..k).map(|_| r.f() * s)); v }).collect();
         // x is still the constrained matrix of the previous rank, so this picks up what it missed
         f.k = 2 * k;
         f.project();
     }
-    let (_, k) = best?;
-    (f.u, f.w) = saved; f.k = k;
-    f.run(15);
-    let ev = f.rotate(k);
-    f.best_quant(&ev, cost, tol, true)
+    best.filter(|b| b.0 < direct).map(|b| (b.1, saved))
 }
