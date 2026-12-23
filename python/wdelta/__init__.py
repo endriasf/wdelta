@@ -24,7 +24,7 @@ from pathlib import Path
 
 from . import hub
 
-__version__ = "0.3.1"
+__version__ = "0.4.0"
 FORMAT = "wdelta-packed-v1"
 MANIFEST = "wdelta.json"
 CACHE = Path(os.environ.get("WDELTA_CACHE", Path.home() / ".cache" / "wdelta"))

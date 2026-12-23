@@ -6,7 +6,7 @@ Lossless compression for fine-tuned models. A fine-tune is stored as a delta aga
 base model, so it downloads and stores at a fraction of its size, and is restored
 byte-for-byte.
 
-> **Status: experimental (v0.3).** The file format may still change before 1.0. Keep your
+> **Status: experimental (v0.4).** The file format may still change before 1.0. Keep your
 > original files until you have verified a restore, and don't use it as your only copy of
 > anything you need to keep long term.
 
@@ -14,12 +14,15 @@ byte-for-byte.
 
 **It can:**
 
-- Shrink a fine-tuned model to 5–54% of its size (bf16 safetensors, tested on 10 fine-tunes
-  from 4 base models), when the base model it was fine-tuned from is available.
+- Shrink a fine-tuned model to 5–54% of its size when the base model it was fine-tuned from is
+  available (bf16 safetensors, tested on 10 fine-tunes from 4 base models).
+- Shrink fine-tunes made by a **merged LoRA adapter** or by **abliteration** much further: under
+  2% of the original size on the two full models tested. It detects these by itself.
+- Handle bf16, fp16 and fp32 weights, also when the base uses a different one of the three.
 - Restore the fine-tune bit-for-bit. Nothing is approximated: every restored shard is checked
   against the SHA-256 of the original.
-- Compress bf16 weights without a base model, to about 66.5%. That matches single-model tools
-  such as ZipNN and DFloat11; it does not beat them.
+- Compress weights without a base model: bf16 to about 66.5%, fp32 to about 83%, fp16 to about
+  85%. For bf16 that matches single-model tools such as ZipNN and DFloat11; it does not beat them.
 - Pin the exact base: the packed model records the base's Hub repo and commit, plus a hash of
   every base tensor it uses, so a wrong or modified base is rejected instead of producing a
   different model.
@@ -29,14 +32,15 @@ byte-for-byte.
 **It cannot:**
 
 - **Help much without the right base.** Savings come from the base model. A model trained from
-  scratch, or compared against the wrong base, gets the ~66.5% base-less result at best.
+  scratch, or compared against the wrong base, gets the base-less result at best.
 - **Promise a fixed ratio.** The result depends on how far the fine-tune moved from its base:
-  5.3% for a light security fine-tune (MetaSecAlign), 53% for
-  Mistral-7B-Instruct-v0.1. The more the training changed the weights, the less there is to gain.
+  0.2% for an abliterated model, 52% for Mistral-7B-Instruct-v0.1. The more the training
+  changed the weights, the less there is to gain. fp32 fine-tunes save less than bf16 ones,
+  because the last digits of each fp32 weight are close to random.
 - **Make downloads smaller if you don't already have the base.** Restoring needs the base; if
   it isn't on your machine it is downloaded too. The saving is largest when many fine-tunes
   share one base you already have.
-- **Compress anything other than bf16.** fp16, fp32, int8 and other quantized tensors are stored
+- **Compress quantized weights.** int8, 4-bit and other quantized tensors are stored
   uncompressed. GGUF and other non-safetensors formats are not supported.
 - **Reduce memory or speed up inference.** It is a storage and transfer format, like zip.
   Models are fully restored before loading. It is not quantization.
@@ -46,8 +50,12 @@ byte-for-byte.
   signatures: anyone can build a valid `.wdz` of a different model. Trust a packed model only as
   much as you trust its source.
 - **Vouch for untested model types.** Testing covered dense transformer LLMs (Qwen3, Mistral,
-  Llama 3.1, 7B–70B). Mixture-of-experts, vision, speech and diffusion models are untested.
-- **Match zstd's speed.** Decoding runs at about 220–240 MB/s on 2 CPU cores, well below
+  Llama 3.1, 7B–70B). Mixture-of-experts, vision and diffusion models are untested. LoRA
+  support was tested on one full model, abliteration on one.
+- **Pack LoRA models quickly.** Finding the adapter's pattern takes time: packing a merged-LoRA
+  8B model ran at 16 MB/s on 2 CPU cores (about 17 minutes), against 65–110 MB/s for most
+  others. Unpacking is not affected.
+- **Match zstd's speed.** Decoding runs at about 125–300 MB/s on 2 CPU cores, well below
   general-purpose decompressors such as zstd, which typically decode at over 1 GB/s.
 
 Whole-model packing (`wdelta-model pack`) compresses every `*.safetensors` file in the model
@@ -59,21 +67,24 @@ Hidden files and folders (names starting with `.`, such as `.gitattributes`) are
 ## How well it works
 
 Measured on real fine-tunes, compressed against the base model named on each model card.
-Sizes are % of the original bf16 file; every wdelta output was restored and checked
-byte-for-byte (SHA-256).
+Sizes are % of the original file; every wdelta output was restored and checked byte-for-byte.
 
-| Fine-tune | Base | BitX | FM-Delta | wdelta |
-| --- | --- | --- | --- | --- |
-| Llama-3.1-Nemotron-70B-Instruct | Llama-3.1-70B-Instruct | 17.66% | not run | **7.38%** (141 GB → 10.4 GB) |
-| Llama-3.1-8B-Instruct-MetaSecAlign | Llama-3.1-8B-Instruct | 12.68% | 7.66% | **5.34%** |
-| Llama-3.1-SuperNova-Lite | Llama-3.1-8B-Instruct | 22.33% | 16.26% | **13.96%** |
-| KernelLLM | Llama-3.1-8B-Instruct | 47.60% | 39.11% | **35.40%** |
-| Huihui-Qwen3-8B-abliterated-v2 | Qwen3-8B | 10.62% | not run | **7.87%** |
-| WebExplorer-8B | Qwen3-8B | 40.71% | not run | **29.06%** |
-| Goedel-Prover-V2-8B | Qwen3-8B | 50.99% | not run | **40.23%** |
-| OpenHermes-2.5-Mistral-7B | Mistral-7B-v0.1 | 46.18% | not run | **34.05%** |
-| zephyr-7b-beta | Mistral-7B-v0.1 | 49.82% | not run | **37.75%** |
-| Mistral-7B-Instruct-v0.1 | Mistral-7B-v0.1 | 62.37% | not run | **53.44%** |
+| Fine-tune | Base | BitX | FM-Delta | wdelta 0.3 | wdelta 0.4 |
+| --- | --- | --- | --- | --- | --- |
+| Huihui-Qwen3-8B-abliterated-v2 | Qwen3-8B | 10.62% | not run | 7.87% | **0.18%** (16.4 GB → 29 MB) |
+| Meta-SecAlign-8B-merged (LoRA, fp16) | Llama-3.1-8B-Instruct | not run | not run | not supported | **1.72%** (16.1 GB → 277 MB) |
+| Llama-3.1-SuperNova-Lite | Llama-3.1-8B-Instruct | 22.33% | 16.26% | 13.96% | **13.25%** |
+| WebExplorer-8B | Qwen3-8B | 40.71% | not run | 29.06% | **28.49%** |
+| OpenHermes-2.5-Mistral-7B | Mistral-7B-v0.1 | 46.18% | not run | 34.05% | **33.72%** |
+| zephyr-7b-beta | Mistral-7B-v0.1 | 49.82% | not run | 37.75% | **37.16%** |
+| Goedel-Prover-V2-8B | Qwen3-8B | 50.99% | not run | 40.23% | **39.27%** |
+| Mistral-7B-Instruct-v0.1 | Mistral-7B-v0.1 | 62.37% | not run | 53.44% | **51.87%** |
+| Llama-3.1-Nemotron-70B-Instruct | Llama-3.1-70B-Instruct | 17.66% | not run | **7.38%** (141 GB → 10.4 GB) | not rerun |
+| Llama-3.1-8B-Instruct-MetaSecAlign (bf16) | Llama-3.1-8B-Instruct | 12.68% | 7.66% | **5.34%** | not rerun |
+| KernelLLM | Llama-3.1-8B-Instruct | 47.60% | 39.11% | **35.40%** | not rerun |
+
+The large gains of 0.4 are limited to fine-tunes whose change is low-rank (the first two rows).
+On ordinary full fine-tunes 0.4 is 1–5% smaller than 0.3.
 
 - **BitX** ([ZipLLM](https://github.com/ds2-lab/ZipLLM), NSDI 2026) at its default zstd
   level 3. ZipLLM's own code was run on the three Llama-3.1-8B fine-tunes and matched our
@@ -86,7 +97,7 @@ byte-for-byte (SHA-256).
   Qwen3-8B, the same as single-model tools such as ZipNN and DFloat11. The gains above come
   entirely from having the base.
 
-All runs used a 2-vCPU machine; decode ran at about 220–240 MB/s on a typical 8B fine-tune.
+All runs used 2-vCPU machines.
 The scripts in `benchmarks/` reproduce every number.
 
 ## What makes it different
@@ -99,9 +110,9 @@ a little, so a fine-tune is mostly predictable from its base. They differ in how
 | --- | --- | --- |
 | BitX / ZipLLM | bitwise XOR of base and fine-tune | zstd (a general-purpose byte compressor) on two byte streams |
 | FM-Delta | integer difference (fpzip mapping) | range coder on the difference's bit length, low bits stored raw |
-| wdelta | integer difference, in steps between adjacent bf16 values | rANS entropy coder, statistics conditioned on the base weight's exponent |
+| wdelta | integer difference from the base weight, or from a low-rank prediction when that is better | rANS entropy coder, statistics conditioned on the predicted weight's exponent |
 
-wdelta's gains come from three choices:
+wdelta's gains come from four choices:
 
 1. **It measures change as a number, not as a bit pattern.** XOR is small only when the two
    values share most of their bits. A weight that moves from 1.0 to 0.99609375, the very next
@@ -117,27 +128,32 @@ wdelta's gains come from three choices:
    ones. wdelta keeps separate statistics for each base exponent, so deltas of small weights
    and of large weights are each coded with their own probabilities. FM-Delta does not condition
    on the base weight, and stores the low bits of each delta uncoded.
+4. **It recognises low-rank changes.** Merging a LoRA adapter changes millions of weights, but
+   all of those changes come from two small matrices. wdelta recovers matrices that explain the
+   change, predicts every weight from them, and codes only the rare rounding differences.
 
 How much each choice contributes varies by model; we have not published a per-step breakdown.
-The total effect is in the table above: 14–58% smaller than BitX (median 26%) and 9.5–30%
-smaller than FM-Delta on the models where both ran.
+The total effect is in the table above.
 
 ## How it works
 
-A bf16 number is 16 bits: 1 sign bit, 8 exponent bits and 7 mantissa bits.
+This describes the delta coding for bf16. fp16 and fp32 work the same way with their own bit
+layouts; a base in a different format is first rounded to the fine-tune's format. A bf16 number
+is 16 bits: 1 sign bit, 8 exponent bits and 7 mantissa bits.
 
 **1. Map each weight to an ordered integer.** Each 16-bit pattern `u` is mapped to an integer
 `ord(u)` (0–65535) such that a larger float always gets a larger integer, and neighbouring
 bf16 values get neighbouring integers, including across zero and across powers of two. The
 mapping is one-to-one, so it is exactly reversible.
 
-**2. Take the difference.** For each weight, `d = ord(fine-tune) − ord(base)`: the number of
-bf16 steps the weight moved. Unchanged weights give 0; most changed weights give a small `d`.
+**2. Take the difference.** For each weight, `d = ord(fine-tune) − ord(prediction)`: the number
+of steps between the prediction and the real value, counted away from zero. The prediction is the
+base weight, or the base weight plus a low-rank correction (below).
 
-**3. Turn differences into symbols.** Each `d` becomes one of 55 symbols:
+**3. Turn differences into symbols.** Each `d` becomes one of up to 143 symbols:
 
-- −15 to +15 each get their own symbol (31 symbols). These cover most weights.
-- Larger values get a symbol for their sign and bit length (24 symbols), followed by their
+- −15 to +15 each get their own symbol. These cover most weights.
+- Larger values get a symbol for their sign, bit length and next bit, followed by their
   remaining low bits written as-is. Those bits are close to random, so modelling them gains
   almost nothing.
 
@@ -152,17 +168,34 @@ Decoding reverses the steps. The decoder already has the base, so it knows which
 for each weight before reading its symbol. Chunks are independent, so they are encoded and
 decoded in parallel on all cores.
 
-**Other record types.** Each tensor in a shard is stored one of four ways, whichever is
+**Low-rank correction.** A quick look at a sample of each matrix shows whether its change could be
+low-rank. If so, wdelta fits `change ≈ U × V` with up to 256 components:
+
+- The file only shows each changed weight after rounding. That still says which narrow interval
+  the true change lies in, so the fit alternates between the best low-rank matrix and moving
+  every entry back into its interval. This recovers the adapter much better than a plain SVD.
+- Rank and precision of `U` and `V` are chosen by the total size they lead to. They are stored in
+  the file, entropy-coded as well.
+- Each weight is predicted as `base + U × V`, rounded. How close the sum was to a rounding
+  boundary is used as extra context, since that is where mistakes happen.
+- It is used only if the result is smaller, and is just as lossless: the prediction decides the
+  size, never the restored value. The decoder uses a fixed order of basic floating-point
+  operations, so every platform computes the same prediction.
+
+**Other record types.** Each tensor in a shard is stored one of four ways, normally the
 smallest:
 
 - **Reference:** identical to the base tensor. Only its name and the base tensor's hash are
   stored.
-- **Delta:** the coding above, for bf16 tensors whose base has the same name and size.
-- **Exponent:** for bf16 tensors with no usable base (new tensors, a resized vocabulary, or no
+- **Delta:** the coding above, for tensors whose base has the same name and number of weights. A
+  different name prefix is accepted (`wav2vec2_bert.encoder.x` for `encoder.x`).
+- **Exponent:** for tensors with no usable base (new tensors, a resized vocabulary, or no
   base at all). Exponents are entropy-coded (they carry most of the redundancy in trained
-  weights); the sign and mantissa bits are stored as-is. This gives the ~66.5% base-less
-  result.
-- **Raw:** everything else (non-bf16 tensors, small tensors, the file header).
+  weights); the sign and mantissa bits are stored as-is. This gives the base-less results.
+- **Raw:** everything else (integers, quantized and very small tensors, the file header).
+
+An fp32 file that only holds bf16 or fp16 values is coded as the smaller format, without loss.
+Files written by v0.3 can still be read; v0.3 cannot read files written by v0.4.
 
 **The file.** A `.wdz` file holds the original safetensors header, one record per tensor, a
 128-bit xxh3 hash of each base tensor it depends on, and the SHA-256 of the original file. On
@@ -176,8 +209,7 @@ checked. `research/entropy_study.py` is the analysis script used for those estim
 
 ## Prior work
 
-wdelta does not introduce a new idea. It implements a known approach and measures it at
-scale on today's bf16 models:
+wdelta builds on known ideas:
 
 - **fpzip** (Lindstrom and Isenburg, 2006) maps floats to integers and codes residuals.
 - **[FM-Delta](https://github.com/ningwanyi/FM-Delta)** (Ning et al., NeurIPS 2024) applies
@@ -189,9 +221,15 @@ scale on today's bf16 models:
   code, so it is not compared.
 - **[ZipLLM / BitX](https://github.com/ds2-lab/ZipLLM)** (Wang et al., NSDI 2026) codes the
   XOR of the two weights with zstd, and showed how much hub storage fine-tunes take.
+- **[ERE](https://arxiv.org/abs/2305.18425)** (Ryu et al., 2023) stores fine-tunes as low-rank
+  approximations of their change, and **[PHLoRA](https://arxiv.org/abs/2509.10971)** and
+  **[LoRD](https://github.com/thomasgauthier/LoRD)** extract LoRA adapters from full checkpoints.
+  These are lossy: they restore a similar model, not the same bytes.
 
-What wdelta adds is engineering rather than a new method: a fast, multithreaded, open
-implementation with bf16 support, a container that pins the exact base (commit and per-tensor
+The delta coder is engineering rather than a new method. Using a low-rank fit as the *prediction*
+for a lossless coder, fitted to rounding intervals, is something we did not find published, but we
+have not made a full literature search. wdelta also adds a multithreaded, open implementation
+for bf16, fp16 and fp32, a container that pins the exact base (commit and per-tensor
 hashes), automatic base download, direct use with Hugging Face transformers, and prebuilt
 binaries for macOS, Windows and Linux.
 
@@ -263,8 +301,8 @@ WDELTA_NET_TESTS=1 ./run_tests.sh   # also packs and restores Qwen3-0.6B from th
 The tests check every one of the 65,536 bf16 values as both base and target, every possible
 delta, special values (±0, ±inf, NaN, subnormals), every record type, a wrong or incomplete
 base, and thousands of truncated or corrupted files, which must fail with a clear error and
-leave no output behind. A golden check requires every platform to produce byte-identical
-output to the reference file made on Linux. CI runs all of it on macOS (Apple Silicon and
+leave no output behind. A golden check requires every platform to restore reference files made on
+Linux (v0.3 and v0.4 formats) byte-for-byte, and to produce the same bf16 file byte-for-byte. CI runs all of it on macOS (Apple Silicon and
 Intel), Windows and Linux on every push.
 
 ## License
