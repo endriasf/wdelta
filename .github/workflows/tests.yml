@@ -2,7 +2,7 @@ name: tests
 
 on:
   push:
-    branches: ["**"]
+    branches: [main]   # other branches are tested by their pull request, so nothing runs twice
   pull_request:
   workflow_dispatch:
   workflow_call:
