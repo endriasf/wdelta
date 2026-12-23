@@ -46,6 +46,7 @@ const MODE_DELTA: u8 = 2;
 const MODE_EXP: u8 = 3;
 const MODE_XDELTA: u8 = 4;
 const MODE_XEXP: u8 = 5;
+const MODE_XPART: u8 = 6; // as XDELTA, against the first rows of a longer base tensor (since v0.4.1)
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
@@ -67,6 +68,8 @@ fn as_bytes_mut(v: &mut [u16]) -> &mut [u8] { unsafe { std::slice::from_raw_part
 enum Buf { W(Vec<u16>), D(Vec<u32>), B(Vec<u8>) }
 impl Buf {
     fn bytes(&self) -> &[u8] { match self { Buf::W(v) => as_bytes(v), Buf::D(v) => unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) }, Buf::B(v) => v } }
+    /// Keep the first n weights.
+    fn truncate(&mut self, n: usize) { match self { Buf::W(v) => v.truncate(n), Buf::D(v) => v.truncate(n), Buf::B(_) => {} } }
     fn words(&self) -> Option<&[u16]> { match self { Buf::W(v) => Some(v), _ => None } }
 }
 
@@ -90,7 +93,7 @@ fn read_range(path: &Path, off: u64, len: u64, dtype: &str) -> Res<Buf> {
 
 // ------------------------------------------------------------------ safetensors
 
-struct TInfo { name: String, dtype: String, rows: usize, start: u64, end: u64 }
+struct TInfo { name: String, dtype: String, rows: usize, matrix: bool, start: u64, end: u64 }
 struct StFile { header_raw: Vec<u8>, data_base: u64, tensors: Vec<TInfo> }
 
 fn read_st(path: &Path) -> Res<StFile> {
@@ -108,6 +111,7 @@ fn read_st(path: &Path) -> Res<StFile> {
         tensors.push(TInfo {
             name: k.clone(),
             dtype: meta["dtype"].as_str().unwrap_or("").to_string(),
+            matrix: meta["shape"].as_array().is_some_and(|s| s.len() >= 2),
             rows: meta["shape"].as_array().and_then(|s| s.first()).and_then(|x| x.as_u64()).unwrap_or(0) as usize,
             start: off[0].as_u64().ok_or("off")?,
             end: off[1].as_u64().ok_or("off")?,
@@ -119,11 +123,12 @@ fn read_st(path: &Path) -> Res<StFile> {
     Ok(StFile { header_raw, data_base: 8 + n, tensors })
 }
 
-struct BaseIndex { map: HashMap<String, (PathBuf, u64, u64, String)> }
+/// Base tensors by name (file, offset, length, dtype), and the row count of those with 2 or more dimensions.
+struct BaseIndex { map: HashMap<String, (PathBuf, u64, u64, String)>, rows: HashMap<String, usize> }
 
 fn load_base(dir: &str) -> Res<BaseIndex> {
-    let mut map = HashMap::new();
-    if dir == "none" { return Ok(BaseIndex { map }); }
+    let (mut map, mut rows) = (HashMap::new(), HashMap::new());
+    if dir == "none" { return Ok(BaseIndex { map, rows }); }
     let dir = Path::new(dir);
     let mut files: Vec<PathBuf> = if dir.is_dir() {
         std::fs::read_dir(dir)?.filter_map(|e| e.ok().map(|e| e.path()))
@@ -133,10 +138,11 @@ fn load_base(dir: &str) -> Res<BaseIndex> {
     for p in files {
         let st = read_st(&p)?;
         for t in &st.tensors {
+            if t.matrix { rows.insert(t.name.clone(), t.rows); }
             map.insert(t.name.clone(), (p.clone(), st.data_base + t.start, t.end - t.start, t.dtype.clone()));
         }
     }
-    Ok(BaseIndex { map })
+    Ok(BaseIndex { map, rows })
 }
 
 fn base_tensor(base: &BaseIndex, name: &str) -> Res<Option<(Buf, String)>> {
@@ -146,6 +152,16 @@ fn base_tensor(base: &BaseIndex, name: &str) -> Res<Option<(Buf, String)>> {
     }
 }
 
+/// Rows a target and base table have in common when only their number of rows differs, as when
+/// tokens were added to or removed from the vocabulary.
+fn shared_rows(base: &BaseIndex, t: &TInfo, bname: &str) -> Option<usize> {
+    let (br, (_, _, blen, bdt)) = (*base.rows.get(bname)?, base.map.get(bname)?);
+    if !t.matrix || br == 0 || t.rows == 0 || br == t.rows { return None; }
+    let width = |len: u64, dt: &str, rows: usize| { let n = len / fmt::Fmt::of_dtype(dt)?.size() as u64; (n % rows as u64 == 0).then_some(n / rows as u64) };
+    let (tw, bw) = (width(t.end - t.start, &t.dtype, t.rows)?, width(*blen, bdt, br)?);
+    (tw == bw && tw > 0).then_some(br.min(t.rows))
+}
+
 /// Name of the base tensor that corresponds to a target tensor. Fine-tuned task models often add or
 /// drop a prefix ("wav2vec2_bert.encoder.x" for "encoder.x"), so if the exact name is missing,
 /// accept the one base tensor whose name is a dotted suffix (or extension) with the same byte length per weight.
@@ -153,7 +169,7 @@ fn match_base<'a>(base: &'a BaseIndex, t: &TInfo) -> Option<&'a str> {
     if let Some((k, _)) = base.map.get_key_value(&t.name) { return Some(k); }
     let weights = |len: u64, dt: &str| fmt::Fmt::of_dtype(dt).map(|f| len / f.size() as u64);
     let want = weights(t.end - t.start, &t.dtype)?;
-    let fits = |k: &str| base.map.get_key_value(k).filter(|(_, v)| weights(v.2, &v.3) == Some(want)).map(|(k, _)| k.as_str());
+    let fits = |k: &str| base.map.get_key_value(k).filter(|(k, v)| weights(v.2, &v.3) == Some(want) || shared_rows(base, t, k).is_some()).map(|(k, _)| k.as_str());
     // drop leading parts of the target's name, longest remaining name first; keep at least two parts
     let mut rest = t.name.as_str();
     while let Some((_, r)) = rest.split_once('.') {
@@ -578,8 +594,12 @@ fn encode_exp(a: &[u16]) -> Vec<u8> {
 
 // ------------------------------------------------------------------ file level
 
+/// A base that leaves more than this share of the base-less size is probably the wrong one.
+/// The most heavily retrained model measured leaves 0.78; an updated version of the right base left 0.93.
+const POOR_BASE: f64 = 0.88;
+
 #[derive(Default)]
-struct Stats { n: [usize; 6], bytes_in: [u64; 6], bytes_out: [u64; 6], low_rank: usize }
+struct Stats { n: [usize; 7], bytes_in: [u64; 7], bytes_out: [u64; 7], low_rank: usize }
 
 fn encode_file(base: &BaseIndex, input: &Path, output: &Path) -> Res<()> {
     let t0 = Instant::now();
@@ -597,17 +617,29 @@ fn encode_file(base: &BaseIndex, input: &Path, output: &Path) -> Res<()> {
     w.write_all(&(st.header_raw.len() as u64).to_le_bytes())?;
     w.write_all(&st.header_raw)?;
     w.write_all(&data_len.to_le_bytes())?;
-    let mut recs: Vec<(u64, u64, Option<&TInfo>)> = Vec::new();
+    // (start, end, tensor, its rows in this record, base tensor)
+    let mut recs: Vec<(u64, u64, Option<&TInfo>, usize, Option<&str>)> = Vec::new();
     let mut pos = 0;
     for t in &st.tensors {
-        if t.start > pos { recs.push((pos, t.start, None)); }
-        recs.push((t.start, t.end, Some(t)));
+        if t.start > pos { recs.push((pos, t.start, None, 0, None)); }
+        let b = match_base(base, t);
+        match b.and_then(|b| shared_rows(base, t, b)) {
+            // more rows than the base: code the shared rows against it and the new ones on their own
+            Some(sh) if sh < t.rows => {
+                let mid = t.start + (t.end - t.start) / t.rows as u64 * sh as u64;
+                recs.push((t.start, mid, Some(t), sh, b));
+                recs.push((mid, t.end, Some(t), t.rows - sh, None));
+            }
+            _ => recs.push((t.start, t.end, Some(t), t.rows, b)),
+        }
         pos = t.end;
     }
-    if pos < data_len { recs.push((pos, data_len, None)); }
+    if pos < data_len { recs.push((pos, data_len, None, 0, None)); }
     w.write_all(&(recs.len() as u32).to_le_bytes())?;
     let mut stats = Stats::default();
-    for (s, e, t) in recs {
+    // bytes of float weights: stored, and as they would be without a base
+    let (mut with_base, mut without) = (0u64, 0u64);
+    for (s, e, t, rows, bname) in recs {
         let tgt = read_range(input, st.data_base + s, e - s, t.map(|t| t.dtype.as_str()).unwrap_or(""))?;
         sha.update(tgt.bytes());
         let (mut mode, mut payload, mut name) = (MODE_RAW, Vec::new(), String::new());
@@ -615,21 +647,32 @@ fn encode_file(base: &BaseIndex, input: &Path, output: &Path) -> Res<()> {
         if let Some(t) = t {
             let raw = tgt.bytes().len();
             let tf = fmt::Fmt::of_dtype(&t.dtype).filter(|_| !matches!(tgt, Buf::B(_)));
-            if let Some(bname) = match_base(base, t) {
-                let (bt, bdt) = base_tensor(base, bname)?.ok_or("base tensor vanished")?;
+            let mut alone = None;
+            if let Some(bname) = bname {
+                let (mut bt, bdt) = base_tensor(base, bname)?.ok_or("base tensor vanished")?;
                 bhash = xxh3_128(bt.bytes());
-                if bt.bytes() == tgt.bytes() {
+                let part = match (tf, fmt::Fmt::of_dtype(&bdt)) {
+                    (Some(tf), Some(bf)) if shared_rows(base, t, bname).is_some() && raw / tf.size() < bt.bytes().len() / bf.size() => { bt.truncate(raw / tf.size()); true }
+                    _ => false,
+                };
+                if !part && bt.bytes() == tgt.bytes() {
                     mode = MODE_REF; name = bname.to_string();
                 } else if let (Some(tf), Some(bf)) = (tf, fmt::Fmt::of_dtype(&bdt)) && raw / tf.size() == bt.bytes().len() / bf.size() {
-                    if let Some(p) = xcodec::encode_xdelta(tf, &tgt, bf, &bt, t.rows) && p.len() < raw {
+                    if let Some(p) = xcodec::encode_xdelta(tf, &tgt, bf, &bt, rows) && p.len() < raw {
                         if p[3] & 1 == 1 { stats.low_rank += 1; }
-                        mode = MODE_XDELTA; payload = p; name = bname.to_string();
+                        mode = if part { MODE_XPART } else { MODE_XDELTA }; payload = p; name = bname.to_string();
                     }
                 }
             }
             // no base, or one so different that coding against it saves little
-            if let Some(tf) = tf && raw >= 4096 && (mode == MODE_RAW || mode == MODE_XDELTA && payload.len() > raw * 3 / 5) {
-                if let Some(p) = xcodec::encode_xexp(tf, &tgt) && p.len() < if mode == MODE_RAW { raw } else { payload.len() } { mode = MODE_XEXP; payload = p; name.clear(); }
+            if let Some(tf) = tf && raw >= 4096 && (mode == MODE_RAW || mode != MODE_REF && payload.len() > raw * 3 / 5) {
+                let p = xcodec::encode_xexp(tf, &tgt).unwrap_or_default();
+                if !p.is_empty() && p.len() < if mode == MODE_RAW { raw } else { payload.len() } { alone = Some(p.len()); mode = MODE_XEXP; payload = p; name.clear(); }
+                else if !p.is_empty() { alone = Some(p.len()); }
+            }
+            if tf.is_some() && bname.is_some() {
+                with_base += match mode { MODE_REF => 0, MODE_RAW => raw, _ => payload.len() } as u64;
+                without += alone.unwrap_or(raw * 2 / 3) as u64; // about what bf16 takes without a base
             }
         }
         if mode == MODE_RAW { payload = tgt.bytes().to_vec(); }
@@ -643,7 +686,7 @@ fn encode_file(base: &BaseIndex, input: &Path, output: &Path) -> Res<()> {
         }
         w.write_all(&(payload.len() as u64).to_le_bytes())?;
         w.write_all(&payload)?;
-        let m = mode as usize;
+        let m = if mode == MODE_XPART { MODE_XDELTA } else { mode } as usize;
         stats.n[m] += 1; stats.bytes_in[m] += e - s; stats.bytes_out[m] += payload.len() as u64;
     }
     let fingerprint = fp.digest128();
@@ -659,6 +702,12 @@ fn encode_file(base: &BaseIndex, input: &Path, output: &Path) -> Res<()> {
     if stats.n[1] + stats.n[4] > 0 {
         println!("  base: {} tensors used, fingerprint {:032x}{}", stats.n[1] + stats.n[4], fingerprint,
                  if base_id.is_empty() { String::new() } else { format!(", label \"{base_id}\"") });
+    }
+    if without > 0 {
+        println!("  with base: {with_base} bytes, without: about {without} bytes");
+        if with_base as f64 > POOR_BASE * without as f64 {
+            eprintln!("warning: the base explains almost nothing of this file. It may be the wrong model, or a different version of it.");
+        }
     }
     let pct = |m: usize| if stats.bytes_in[m] > 0 { 100.0 * stats.bytes_out[m] as f64 / stats.bytes_in[m] as f64 } else { 0.0 };
     println!("  tensors: {} delta ({:.2}%, {} low-rank), {} exp-coded ({:.2}%), {} identical, {} raw ({:.3} GB)",
@@ -744,8 +793,12 @@ fn decode_file(base: &BaseIndex, input: &Path, output: Option<&Path>) -> Res<()>
                 prof(2, t);
                 Buf::W(a)
             }
-            MODE_XDELTA => {
-                let bt = base_buf.ok_or("missing base")?;
+            MODE_XDELTA | MODE_XPART => {
+                let mut bt = base_buf.ok_or("missing base")?;
+                if mode == MODE_XPART {
+                    let f = payload.first().and_then(|&x| fmt::Fmt::of_u8(x)).ok_or("bad format")?;
+                    bt.truncate((nbytes / f.size() as u64) as usize); // a base that is too short is caught below
+                }
                 prof(0, t);
                 let t = Instant::now();
                 let a = xcodec::decode_xdelta(&payload, &bt, nbytes).map_err(|e| format!("{name}: {e}"))?;
@@ -865,7 +918,7 @@ fn info_file(input: &Path) -> Res<()> {
         if nl > 0 { rdf(&mut f, 16)?; }
         let pl = u64::from_le_bytes(rdf(&mut f, 8)?.try_into().unwrap());
         f.seek_relative(pl as i64)?;
-        let mode = match mode { 4 => 2, 5 => 3, m => m }; // same meaning as the v0.3 records
+        let mode = match mode { 4 | 6 => 2, 5 => 3, m => m }; // same meaning as the v0.3 records
         if mode < 4 { n[mode] += 1; inb[mode] += nb; outb[mode] += pl; }
     }
     let fp = u128::from_le_bytes(rdf(&mut f, 16)?.try_into().unwrap());
@@ -1085,6 +1138,33 @@ mod tests {
         // the base itself encoded against itself is all references
         encode_file(&b, &base, &d.join("self.wdz")).unwrap();
         decode_file(&b, &d.join("self.wdz"), None).unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn resized_tables_use_the_rows_they_share() {
+        let d = temp_dir("resize");
+        let mut rng = Rng(9);
+        let n = 64usize;
+        let big: Vec<u16> = (0..1200 * n).map(|_| rng.weight()).collect();
+        let near: Vec<u16> = big.iter().map(|&u| if rng.next() % 9 == 0 { u ^ 1 } else { u }).collect();
+        let wide = |v: &[u16]| -> Vec<u8> { v.iter().flat_map(|&x| ((x as u32) << 16 | 0x1234).to_le_bytes()).collect() };
+        for (name, br, tr) in [("fewer", 1200usize, 1000usize), ("more", 1000, 1200), ("one more", 1199, 1200)] {
+            let (b, t, o) = (d.join("b.safetensors"), d.join("t.safetensors"), d.join("t.wdz"));
+            write_st(&b, &[("m.embed", "BF16", vec![br, n], bf16_bytes(&big[..br * n])), ("m.head", "F32", vec![br, n], wide(&big[..br * n])), ("m.same", "BF16", vec![br, n], bf16_bytes(&big[..br * n])), ("m.vec", "BF16", vec![br], bf16_bytes(&big[..br]))], true);
+            write_st(&t, &[("x.m.embed", "BF16", vec![tr, n], bf16_bytes(&near[..tr * n])), ("m.head", "F32", vec![tr, n], wide(&near[..tr * n])), ("m.same", "BF16", vec![tr, n], bf16_bytes(&big[..tr * n])), ("m.vec", "BF16", vec![tr], bf16_bytes(&near[..tr]))], true);
+            let base = load_base(b.to_str().unwrap()).unwrap();
+            encode_file(&base, &t, &o).unwrap();
+            decode_file(&base, &o, Some(&d.join("out"))).unwrap();
+            info_file(&o).unwrap();
+            assert!(std::fs::read(&t).unwrap() == std::fs::read(d.join("out")).unwrap(), "{name}");
+            let new_rows = (tr.saturating_sub(br) * n * 8) as u64;
+            let size = std::fs::metadata(&o).unwrap().len();
+            assert!(size < std::fs::metadata(&t).unwrap().len() / 6 + new_rows, "{name}: {size}");
+            // a base with fewer rows than needed must be refused, not read past its end
+            write_st(&b, &[("m.embed", "BF16", vec![10, n], bf16_bytes(&big[..10 * n])), ("m.head", "F32", vec![10, n], wide(&big[..10 * n])), ("m.same", "BF16", vec![10, n], bf16_bytes(&big[..10 * n]))], true);
+            assert!(decode_file(&load_base(b.to_str().unwrap()).unwrap(), &o, None).is_err());
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 

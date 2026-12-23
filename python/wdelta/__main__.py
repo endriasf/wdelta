@@ -2,6 +2,7 @@
 import argparse
 import json
 import sys
+import warnings
 
 from . import info, pack, unpack
 
@@ -12,6 +13,7 @@ def main(argv=None):
     p = sub.add_parser("pack", help="compress a fine-tune against its base")
     p.add_argument("finetune", help="local folder or Hugging Face repo id")
     p.add_argument("--base", required=True, help="local folder or Hugging Face repo id of the base model")
+    p.add_argument("--base-revision", help="branch, tag or commit of the base repo (default: its current main branch)")
     p.add_argument("--base-id", help="repo id to record when --base is a local folder")
     p.add_argument("-o", "--out", required=True, help="output folder")
     u = sub.add_parser("unpack", help="restore a packed model (downloads the base if needed)")
@@ -22,7 +24,11 @@ def main(argv=None):
     i.add_argument("packed")
     a = ap.parse_args(argv)
     if a.cmd == "pack":
-        m = pack(a.finetune, a.base, a.out, base_id=a.base_id)
+        with warnings.catch_warnings(record=True) as notes:
+            warnings.simplefilter("always")
+            m = pack(a.finetune, a.base, a.out, base_id=a.base_id, base_revision=a.base_revision)
+        for n in notes:
+            print(f"warning: {n.message}", file=sys.stderr)
         print(f"packed {len(m['shards'])} shards: {m['bytes'] / 1e9:.2f} GB -> {m['packed_bytes'] / 1e9:.2f} GB "
               f"({100 * m['packed_bytes'] / m['bytes']:.1f}%), base {m['base']['repo']}@{(m['base']['revision'] or '')[:10]}")
         extras = m.get("extras", [])

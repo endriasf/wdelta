@@ -16,8 +16,8 @@ byte-for-byte.
 
 - Shrink a fine-tuned model to 5–54% of its size when the base model it was fine-tuned from is
   available (bf16 safetensors, tested on 10 fine-tunes from 4 base models).
-- Shrink fine-tunes made by a **merged LoRA adapter** or by **abliteration** much further: under
-  2% of the original size on the two full models tested. It detects these by itself.
+- Shrink fine-tunes made by a **merged LoRA adapter** or by **abliteration** much further: 0.2–3%
+  of the original size on the ten full models tested. It detects these by itself.
 - Handle bf16, fp16 and fp32 weights, also when the base uses a different one of the three.
 - Restore the fine-tune bit-for-bit. Nothing is approximated: every restored shard is checked
   against the SHA-256 of the original.
@@ -33,6 +33,10 @@ byte-for-byte.
 
 - **Help much without the right base.** Savings come from the base model. A model trained from
   scratch, or compared against the wrong base, gets the base-less result at best.
+- **Guess the right version of the base.** Authors sometimes replace a base model's weights. One
+  fine-tune in the table above packs to 0.28% against the version it was made from and to 79%
+  against today's version. wdelta warns when a base explains almost nothing; pick the older
+  version with `--base-revision`.
 - **Promise a fixed ratio.** The result depends on how far the fine-tune moved from its base:
   0.2% for an abliterated model, 52% for Mistral-7B-Instruct-v0.1. The more the training
   changed the weights, the less there is to gain. fp32 fine-tunes save less than bf16 ones,
@@ -51,7 +55,7 @@ byte-for-byte.
   much as you trust its source.
 - **Vouch for untested model types.** Testing covered dense transformer LLMs (Qwen3, Mistral,
   Llama 3.1, 7B–70B). Mixture-of-experts, vision and diffusion models are untested. LoRA
-  support was tested on one full model, abliteration on one.
+  support was tested on nine full models, abliteration on one.
 - **Pack LoRA models quickly.** Finding the adapter's pattern takes time: packing a merged-LoRA
   8B model ran at 16 MB/s on 2 CPU cores (about 17 minutes), against 65–110 MB/s for most
   others. Unpacking is not affected.
@@ -85,6 +89,19 @@ Sizes are % of the original file; every wdelta output was restored and checked b
 
 The large gains of 0.4 are limited to fine-tunes whose change is low-rank (the first two rows).
 On ordinary full fine-tunes 0.4 is 1–5% smaller than 0.3.
+
+More merged-LoRA models, each by a different author, packed with 0.4.0 unless noted:
+
+| Merged-LoRA model | Base | Format | Original | wdelta |
+| --- | --- | --- | --- | --- |
+| nairanu6115/tinyllama-erp-merged | TinyLlama-1.1B-Chat-v1.0 | fp16 | 2.2 GB | 0.33% |
+| zhuaQian/my_lora_cause_model1 | TinyLlama-1.1B-Chat-v1.0 | fp32 | 4.4 GB | 0.73% |
+| HarithSami/qwen2.5-7b-instruct-arabic-yt-merged | Qwen2.5-7B-Instruct | bf16 | 15.2 GB | 0.95% |
+| Offlin33er/qwen25-coder-7b-solidity-audit-v3-merged | Qwen2.5-Coder-7B-Instruct | bf16 | 15.2 GB | 1.52% |
+| vindows/qwen2.5-7b-text-to-sql-merged | Qwen2.5-7B-Instruct | fp16 | 15.2 GB | 1.72% |
+| Xerror/Mimi-Chatbot-OFFICIAL_merged_16bit | Mistral-7B-Instruct-v0.2 | bf16 | 14.5 GB | 2.37% |
+| Shahin43/qwen3-4b-pi-warehouse-rl-lora-merged-v2 | Qwen3-4B | bf16 | 8.0 GB | 2.72% |
+| jiangcongtao/autotrain-Phi3-mini-4k-instruct-merged | Phi-3-mini-4k-instruct at `ff07dc0` | fp16 | 7.6 GB | 0.28% (0.4.1) |
 
 - **BitX** ([ZipLLM](https://github.com/ds2-lab/ZipLLM), NSDI 2026) at its default zstd
   level 3. ZipLLM's own code was run on the three Llama-3.1-8B fine-tunes and matched our
@@ -188,14 +205,16 @@ smallest:
 - **Reference:** identical to the base tensor. Only its name and the base tensor's hash are
   stored.
 - **Delta:** the coding above, for tensors whose base has the same name and number of weights. A
-  different name prefix is accepted (`wav2vec2_bert.encoder.x` for `encoder.x`).
+  different name prefix is accepted (`wav2vec2_bert.encoder.x` for `encoder.x`). If only the number
+  of rows differs, as when tokens were added to the vocabulary, the shared rows are coded this way.
 - **Exponent:** for tensors with no usable base (new tensors, a resized vocabulary, or no
   base at all). Exponents are entropy-coded (they carry most of the redundancy in trained
   weights); the sign and mantissa bits are stored as-is. This gives the base-less results.
 - **Raw:** everything else (integers, quantized and very small tensors, the file header).
 
 An fp32 file that only holds bf16 or fp16 values is coded as the smaller format, without loss.
-Files written by v0.3 can still be read; v0.3 cannot read files written by v0.4.
+Files written by v0.3 can still be read; v0.3 cannot read files written by v0.4. Files in which a
+table has fewer rows than the base's need v0.4.1 or newer.
 
 **The file.** A `.wdz` file holds the original safetensors header, one record per tensor, a
 128-bit xxh3 hash of each base tensor it depends on, and the SHA-256 of the original file. On
@@ -255,6 +274,9 @@ models are downloaded over plain HTTPS. Requires Rust 1.85 or newer to build.
 ```bash
 # compress a fine-tune against its base (local folders or Hugging Face repo ids)
 wdelta-model pack my-org/my-finetune --base meta-llama/Llama-3.1-8B-Instruct -o packed/
+
+# if the base model was updated after the fine-tune was made, name the version to use
+wdelta-model pack my-org/my-finetune --base org/base --base-revision ff07dc0 -o packed/
 
 # restore it; the base is downloaded automatically at the exact commit recorded at pack time
 wdelta-model unpack packed/ -o restored/
