@@ -25,9 +25,9 @@ def _api(repo: str, revision: str | None = None) -> dict:
         return json.loads(r.read())
 
 
-def commit_of(repo: str) -> str:
-    """Current commit hash of a repo's main branch."""
-    return _api(repo)["sha"]
+def commit_of(repo: str, revision: str | None = None) -> str:
+    """Full commit hash of a branch, tag or (short) commit; of the main branch by default."""
+    return _api(repo, revision)["sha"]
 
 
 def download(repo: str, dest: Path, patterns: list[str] | None = None, revision: str | None = None) -> Path:

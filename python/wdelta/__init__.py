@@ -17,18 +17,21 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
+import warnings
 from pathlib import Path
 
 from . import hub
 
-__version__ = "0.4.0"
+__version__ = "0.4.1"
 FORMAT = "wdelta-packed-v1"
 MANIFEST = "wdelta.json"
 CACHE = Path(os.environ.get("WDELTA_CACHE", Path.home() / ".cache" / "wdelta"))
 WEIGHT_EXT = ".safetensors"
+POOR_BASE = 0.88  # as in src/main.rs
 
 
 # ------------------------------------------------------------------ binary
@@ -58,7 +61,7 @@ def _resolve(spec: str, kind: str, patterns=None, revision: str | None = None) -
     if p.is_dir():
         return p, None, None
     repo = spec[3:] if spec.startswith("hf:") else spec
-    commit = revision or hub.commit_of(repo)
+    commit = hub.commit_of(repo, revision)
     local = hub.download(repo, CACHE / kind / repo.replace("/", "__") / commit, patterns=patterns, revision=commit)
     return local, repo, commit
 
@@ -95,6 +98,9 @@ def pack(finetune: str, base: str, out: str, base_id: str | None = None, base_re
     finetune, base: a local folder or a Hugging Face repo id ("org/name").
     base_id: label recorded for the base when `base` is a local folder (normally its repo id),
              so that `unpack` can download it later.
+    base_revision: branch, tag or commit of the base repo, if not its current main branch. Use the
+             version the fine-tune was made from: authors sometimes replace a base model's weights.
+    Warns if the base explains almost nothing of the fine-tune, which suggests the wrong one.
     Returns the manifest.
     """
     ft_dir, ft_repo, ft_commit = _resolve(finetune, "src")
@@ -105,6 +111,7 @@ def pack(finetune: str, base: str, out: str, base_id: str | None = None, base_re
     env = dict(os.environ, WDELTA_BASE_ID=label)
     files = _model_files(ft_dir)
     shards, total_in, total_out = [], 0, 0
+    with_base = without = 0
     for rel in files:
         if rel.suffix != WEIGHT_EXT or rel.name == MANIFEST:
             continue
@@ -112,7 +119,9 @@ def pack(finetune: str, base: str, out: str, base_id: str | None = None, base_re
         wdz = out_dir / rel.with_name(rel.name + ".wdz")
         wdz.parent.mkdir(parents=True, exist_ok=True)
         bsub = _base_dir_for(b_dir, rel)
-        _run("encode", str(b_dir / bsub), str(f), str(wdz), env=env)
+        log = _run("encode", str(b_dir / bsub), str(f), str(wdz), env=env)
+        if hit := re.search(r"with base: (\d+) bytes, without: about (\d+) bytes", log):
+            with_base += int(hit[1]); without += int(hit[2])
         shards.append({"file": rel.as_posix(), "wdz": wdz.relative_to(out_dir).as_posix(), "base_dir": bsub,
                        "bytes": f.stat().st_size, "wdz_bytes": wdz.stat().st_size, "sha256": _sha256(f)})
         total_in += f.stat().st_size
@@ -131,6 +140,10 @@ def pack(finetune: str, base: str, out: str, base_id: str | None = None, base_re
         (out_dir / rel).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(ft_dir / rel, out_dir / rel)
         extras.append({"file": rel.as_posix(), "bytes": (ft_dir / rel).stat().st_size, "sha256": _sha256(ft_dir / rel)})
+    if without and with_base > POOR_BASE * without:
+        warnings.warn(f"{label} explains almost nothing of this model ({100 * total_out / total_in:.0f}% of its size remains). "
+                      "It may be the wrong base, or a different version of it: base models are sometimes updated after a "
+                      "fine-tune was made. Try the version from that time with base_revision (--base-revision).", stacklevel=2)
     manifest = {
         "format": FORMAT, "wdelta_version": __version__,
         "base": {"repo": label, "revision": b_commit or base_revision},

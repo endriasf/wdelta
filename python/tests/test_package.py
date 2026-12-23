@@ -192,6 +192,33 @@ def test_damaged_packed_file_is_rejected(models):
     assert not (tmp / "restored").exists()
 
 
+def test_wrong_base_gives_a_warning_and_right_base_does_not(models, recwarn, capsys):
+    from wdelta.__main__ import main
+    base, ft, tmp = models
+    wdelta.pack(str(ft), str(base), str(tmp / "good"))
+    assert not [w for w in recwarn if "explains almost nothing" in str(w.message)]
+    rng = np.random.default_rng(5)
+    other, one = tmp / "other", tmp / "one"
+    other.mkdir(); one.mkdir()
+    for d in (other, one):
+        write_st(d / "model.safetensors", {"l.w": ("BF16", bf16(rng.standard_normal((512, 512)) * 0.02))})
+    with pytest.warns(UserWarning, match="explains almost nothing"):
+        wdelta.pack(str(one), str(other), str(tmp / "bad"))
+    main(["pack", str(one), "--base", str(other), "-o", str(tmp / "bad2")])
+    assert "--base-revision" in capsys.readouterr().err
+
+
+def test_base_revision_is_resolved_to_a_full_commit(models, monkeypatch):
+    from wdelta.__main__ import main
+    base, ft, tmp = models
+    asked = []
+    monkeypatch.setattr(wdelta.hub, "commit_of", lambda repo, rev=None: asked.append((repo, rev)) or "f" * 40)
+    monkeypatch.setattr(wdelta.hub, "download", lambda repo, dest, patterns=None, revision=None: asked.append(revision) or base)
+    main(["pack", str(ft), "--base", "org/base", "--base-revision", "abc123", "-o", str(tmp / "packed")])
+    assert asked == [("org/base", "abc123"), "f" * 40]
+    assert wdelta.info(str(tmp / "packed"))["base"] == {"repo": "org/base", "revision": "f" * 40}
+
+
 def test_command_line(models, capsys):
     from wdelta.__main__ import main
     base, ft, tmp = models
